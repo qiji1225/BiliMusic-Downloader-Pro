@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""B 站账号接口：SESSDATA Cookie 登录 / 收藏夹读取。"""
+"""B 站账号接口：SESSDATA Cookie 登录 / 收藏夹 / 合集 / 系列 读取。"""
 import json
 import os
 import re
 import time
 import urllib.parse
 import urllib.request
+import uuid
 
 from core import paths
 
@@ -20,6 +21,18 @@ API_FOLDERS = ("https://api.bilibili.com/x/v3/fav/folder/created/list-all"
                "?up_mid=%s&web_location=333.1387")
 API_FOLDER_LIST = ("https://api.bilibili.com/x/v3/fav/resource/list"
                    "?media_id=%s&pn=%d&ps=%d&order=mtime&type=0&tid=0&platform=web")
+API_SEASON_ARCHIVES = ("https://api.bilibili.com/x/polymer/web-space/seasons_archives_list"
+                       "?mid=%s&season_id=%s&sort_reverse=false&page_num=%d&page_size=%d")
+API_SERIES_ARCHIVES = ("https://api.bilibili.com/x/series/archives"
+                       "?mid=%s&series_id=%s&only_normal=true&sort=desc&pn=%d&ps=%d")
+API_SERIES_INFO = "https://api.bilibili.com/x/series/series?series_id=%s"
+API_SEASONS_SERIES = ("https://api.bilibili.com/x/polymer/web-space/seasons_series_list"
+                      "?mid=%s&page_num=%d&page_size=%d")
+
+# 普通视频：/view 一次拿到标题 + 全部分 P（pages 里带 page/part/duration/cid）
+API_VIEW = "https://api.bilibili.com/x/web-interface/view?%s"
+
+SHORT_HOSTS = ("b23.tv", "bili2233.cn", "bili22.cn", "bili33.cn", "bili22.com")
 
 
 class BiliError(RuntimeError):
@@ -85,21 +98,46 @@ def cookie_file(cookie):
 
 
 # ---------------------------------------------------------------- HTTP
-def _get_json(url, cookie="", timeout=15):
+# B 站接口对未登录请求做风控校验，缺 buvid3 会返回 -352，这里带一个随机设备号
+_BUVID3 = uuid.uuid4().hex.upper() + "infoc"
+_B_NUT = str(int(time.time()))
+
+
+def _refresh_buvid():
+    global _BUVID3, _B_NUT
+    _BUVID3 = uuid.uuid4().hex.upper() + "infoc"
+    _B_NUT = str(int(time.time()))
+
+
+def _cookie_with_buvid(cookie=""):
+    ck = (cookie or "").strip()
+    if "buvid3" in ck.lower():
+        return ck
+    extra = "buvid3=%s; b_nut=%s" % (_BUVID3, _B_NUT)
+    return (ck + "; " + extra) if ck else extra
+
+
+def _get_json(url, cookie="", timeout=15, _retry=1):
     headers = {
         "User-Agent": UA,
         "Referer": "https://www.bilibili.com/",
+        "Origin": "https://space.bilibili.com",
         "Accept": "application/json, text/plain, */*",
         "Accept-Language": "zh-CN,zh;q=0.9",
+        "Cookie": _cookie_with_buvid(cookie),
     }
-    if cookie:
-        headers["Cookie"] = cookie
     req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read().decode("utf-8", "replace"))
+            data = json.loads(r.read().decode("utf-8", "replace"))
     except Exception as e:
         raise BiliError("B 站接口请求失败：%s" % e)
+    # -352：风控校验失败，换个设备号退避重试一次
+    if data.get("code") == -352 and _retry > 0:
+        time.sleep(1.5)
+        _refresh_buvid()
+        return _get_json(url, cookie, timeout, _retry - 1)
+    return data
 
 
 def _check(data):
@@ -110,6 +148,7 @@ def _check(data):
             -111: "csrf 校验失败（Cookie 不完整）",
             -400: "请求参数有误",
             -403: "访问被拒绝（可能需要重新登录）",
+            -404: "内容不存在：合集/收藏夹可能已删除或设为私密",
             -412: "被 B 站风控拦截，请稍后再试" }.get(code)
     raise BiliError(msg or ("B 站返回错误 %s：%s" % (code, data.get("message") or "")))
 
@@ -175,4 +214,335 @@ def folder_page(cookie, media_id, page=1, size=20):
         "size": size,
         "has_more": page * size < total,
         "items": items,
+    }
+
+
+# ---------------------------------------------------------------- 合集 / 系列
+def _abs_url(raw):
+    u = (raw or "").strip().strip('"').strip("'")
+    if not u:
+        return ""
+    if not re.match(r"^https?://", u, re.I):
+        if re.search(r"(^|\.)(bilibili\.com|b23\.tv|bili2233\.cn)/", u, re.I):
+            u = "https://" + u.lstrip("/")
+    return u
+
+
+def _resolve_short(url, timeout=10):
+    """b23.tv 短链还原成真实地址；失败就原样返回。"""
+    try:
+        host = (urllib.parse.urlparse(url).netloc or "").lower()
+    except Exception:
+        return url
+    if not any(host == h or host.endswith("." + h) for h in SHORT_HOSTS):
+        return url
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.geturl() or url
+    except Exception:
+        return url
+
+
+def parse_collection(url):
+    """识别 B 站合集 / 系列 / 收藏夹链接。
+
+    返回 dict(kind='season'|'series'|'fav', mid, sid, url)，不是合集类链接返回 None。
+    支持：
+      · https://space.bilibili.com/{mid}/channel/collectiondetail?sid={season_id}
+      · https://space.bilibili.com/{mid}/channel/seriesdetail?sid={series_id}
+      · https://space.bilibili.com/{mid}/lists/{id}?type=season|series
+      · https://www.bilibili.com/medialist/play/{mid}?business=space_collection&business_id={id}
+      · https://www.bilibili.com/medialist/detail/ml{media_id}
+      · https://www.bilibili.com/list/ml{media_id}
+      · https://space.bilibili.com/{mid}/favlist?fid={media_id}
+      · b23.tv 短链（自动还原）
+    """
+    u = _abs_url(url)
+    if not u or not re.match(r"^https?://", u, re.I):
+        return None
+    u = _resolve_short(u)
+    try:
+        p = urllib.parse.urlparse(u)
+    except Exception:
+        return None
+    host = (p.netloc or "").lower()
+    path = p.path or ""
+    query = urllib.parse.parse_qs(p.query or "")
+    q = {k: (v[0] if v else "") for k, v in query.items()}
+
+    if "bilibili.com" not in host:
+        return None
+
+    # 收藏夹：/medialist/detail/ml123、/list/ml123、/medialist/play/ml123
+    m = re.search(r"/(?:medialist/(?:detail|play)|list)/ml(\d+)", path, re.I)
+    if m:
+        return {"kind": "fav", "mid": 0, "sid": int(m.group(1)), "url": u}
+    # 空间收藏夹：/favlist?fid=123
+    if "/favlist" in path and q.get("fid"):
+        mid_m = re.search(r"space\.bilibili\.com/(\d+)", u, re.I)
+        return {"kind": "fav", "mid": int(mid_m.group(1)) if mid_m else 0,
+                "sid": int(q["fid"]), "url": u}
+
+    mid = 0
+    mid_m = re.search(r"space\.bilibili\.com/(\d+)", u, re.I)
+    if mid_m:
+        mid = int(mid_m.group(1))
+    else:
+        # 合集播放页：/medialist/play/{mid}?business=space_collection&business_id={sid}
+        play_m = re.search(r"/medialist/play/(\d+)", path, re.I)
+        if play_m:
+            mid = int(play_m.group(1))
+
+    sid_raw = q.get("sid") or q.get("season_id") or q.get("series_id") or q.get("business_id") or ""
+    if not sid_raw:
+        list_m = re.search(r"/lists/(\d+)", path, re.I)
+        if list_m:
+            sid_raw = list_m.group(1)
+    if not sid_raw or not str(sid_raw).isdigit():
+        return None
+
+    typ = (q.get("type") or "").lower()
+    biz = (q.get("business") or "").lower()
+    is_series = ("series" in typ or "series" in path.lower() or biz == "space_series")
+    return {
+        "kind": "series" if is_series else "season",
+        "mid": mid,
+        "sid": int(sid_raw),
+        "url": u,
+    }
+
+
+def is_collection_url(url):
+    return parse_collection(url) is not None
+
+
+def _fix_cover(url):
+    url = url or ""
+    if url.startswith("//"):
+        return "https:" + url
+    if url.startswith("http://"):
+        return "https://" + url[7:]
+    return url
+
+
+def _norm_archive(a):
+    bvid = (a.get("bvid") or "").strip()
+    if not bvid:
+        return None
+    return {
+        "bvid": bvid,
+        "url": "https://www.bilibili.com/video/" + bvid,
+        "title": a.get("title") or "",
+        "cover": _fix_cover(a.get("pic") or a.get("cover") or ""),
+        "duration": int(a.get("duration") or 0),
+        "pubdate": int(a.get("pubdate") or 0),
+        "upper": ((a.get("owner") or {}).get("name") or a.get("author") or ""),
+        "view": int(((a.get("stat") or {}).get("view")) or 0),
+    }
+
+
+def season_page(cookie, mid, season_id, page=1, size=30):
+    if not mid:
+        raise BiliError("链接里缺少 UP 主 mid，请从合集页地址栏复制完整链接")
+    data = _check(_get_json(API_SEASON_ARCHIVES % (mid, season_id, page, size), cookie)) or {}
+    meta = data.get("meta") or {}
+    page_info = data.get("page") or {}
+    total = int(page_info.get("total") or meta.get("total") or 0)
+    items = [x for x in (_norm_archive(a) for a in (data.get("archives") or [])) if x]
+    return {
+        "kind": "season",
+        "mid": int(mid),
+        "sid": int(season_id),
+        "title": meta.get("name") or ("合集 %s" % season_id),
+        "cover": _fix_cover(meta.get("cover") or ""),
+        "total": total or len(items),
+        "page": page,
+        "size": size,
+        "has_more": page * size < (total or len(items)),
+        "items": items,
+    }
+
+
+def _series_title(cookie, series_id):
+    try:
+        data = _check(_get_json(API_SERIES_INFO % series_id, cookie)) or {}
+        meta = data.get("meta") or {}
+        return meta.get("name") or meta.get("title") or ""
+    except Exception:
+        return ""
+
+
+def series_page(cookie, mid, series_id, page=1, size=30):
+    if not mid:
+        raise BiliError("链接里缺少 UP 主 mid，请从系列页地址栏复制完整链接")
+    data = _check(_get_json(API_SERIES_ARCHIVES % (mid, series_id, page, size), cookie)) or {}
+    page_info = data.get("page") or {}
+    total = int(page_info.get("total") or 0)
+    items = [x for x in (_norm_archive(a) for a in (data.get("archives") or [])) if x]
+    title = _series_title(cookie, series_id) if page == 1 else ""
+    return {
+        "kind": "series",
+        "mid": int(mid),
+        "sid": int(series_id),
+        "title": title or ("系列 %s" % series_id),
+        "cover": items[0]["cover"] if items else "",
+        "total": total or len(items),
+        "page": page,
+        "size": size,
+        "has_more": page * size < (total or len(items)),
+        "items": items,
+    }
+
+
+def collection_page(parsed, cookie="", page=1, size=30):
+    """按 parse_collection() 的结果取一页内容。"""
+    kind = parsed.get("kind")
+    if kind == "fav":
+        data = folder_page(cookie, parsed["sid"], page, size)
+        data.update({"kind": "fav", "mid": parsed.get("mid") or 0, "sid": parsed["sid"],
+                     "cover": ""})
+        return data
+    if kind == "series":
+        return series_page(cookie, parsed.get("mid") or 0, parsed["sid"], page, size)
+    return season_page(cookie, parsed.get("mid") or 0, parsed["sid"], page, size)
+
+
+def collection_all(parsed, cookie="", limit=500):
+    """把一个合集/系列/收藏夹的所有条目取全（最多 limit 条）。"""
+    first = collection_page(parsed, cookie, 1, 30)
+    items = list(first.get("items") or [])
+    page = 1
+    while first.get("has_more") and len(items) < limit:
+        page += 1
+        time.sleep(0.3)
+        pg = collection_page(parsed, cookie, page, 30)
+        got = pg.get("items") or []
+        if not got:
+            break
+        items.extend(got)
+        first["has_more"] = pg.get("has_more")
+    seen = set()
+    uniq = []
+    for it in items:
+        if it["bvid"] in seen:
+            continue
+        seen.add(it["bvid"])
+        uniq.append(it)
+    return {
+        "kind": first.get("kind"),
+        "mid": first.get("mid"),
+        "sid": first.get("sid"),
+        "title": first.get("title") or "",
+        "cover": first.get("cover") or "",
+        "total": first.get("total") or len(uniq),
+        "items": uniq[:limit],
+        "truncated": (first.get("total") or 0) > limit,
+    }
+
+
+# ---------------------------------------------------------------- 普通视频 / 分 P
+_BV_RE = re.compile(r"BV[0-9A-Za-z]{10}", re.I)
+_AV_RE = re.compile(r"av(\d+)", re.I)
+
+
+def parse_video(url):
+    """识别普通视频链接（含分 P 参数）。
+
+    返回 dict(bvid, page)，不是视频链接返回 None。
+    支持：
+      · https://www.bilibili.com/video/BV1xx411c7mD
+      · https://www.bilibili.com/video/BV1xx411c7mD?p=2
+      · https://www.bilibili.com/video/av170001?p=2
+      · https://www.bilibili.com/video/av170001/index_2.html
+      · 直接粘贴 BV 号 / av 号
+      · b23.tv、m.bilibili.com 短链（自动还原）
+    """
+    raw = (url or "").strip().strip('"').strip("'")
+    if not raw:
+        return None
+    if re.match(r"^https?://", raw, re.I) or re.match(r"^(m\.|www\.)?bilibili\.com/", raw, re.I):
+        u = _abs_url(raw)
+        if not re.match(r"^https?://", u, re.I):
+            u = "https://" + u
+        u = _resolve_short(u)
+        try:
+            p = urllib.parse.urlparse(u)
+        except Exception:
+            return None
+        if "bilibili.com" not in (p.netloc or "").lower():
+            return None
+        path = p.path or ""
+        m = _BV_RE.search(path) or _AV_RE.search(path)
+        if not m:
+            return None
+        vid = m.group(0)
+        page = None
+        q = urllib.parse.parse_qs(p.query or "")
+        if q.get("p") and q["p"][0].isdigit():
+            page = int(q["p"][0])
+        if page is None:
+            m2 = re.search(r"/index_(\d+)\.html", path, re.I)
+            if m2:
+                page = int(m2.group(1))
+    else:
+        m = _BV_RE.match(raw) or _AV_RE.match(raw)
+        if not m:
+            return None
+        vid = m.group(0)
+        page = None
+    bvid = vid if vid.upper().startswith("BV") else ""
+    return {
+        "bvid": bvid,
+        "aid": int(_AV_RE.match(vid).group(1)) if not bvid else 0,
+        "id": vid,
+        "page": page,
+    }
+
+
+def is_video_url(url):
+    return parse_video(url) is not None
+
+
+def video_parts(parsed, cookie="", limit=200):
+    """取一个视频的全部分 P 列表（顺便拿到标题 / UP 主 / 封面）。"""
+    bvid = parsed.get("bvid") or ""
+    aid = int(parsed.get("aid") or 0)
+    if bvid:
+        q = "bvid=" + bvid
+    elif aid:
+        q = "aid=" + str(aid)
+    else:
+        raise BiliError("链接里找不到 BV 号 / av 号")
+    data = _check(_get_json(API_VIEW % q, cookie)) or {}
+    title = data.get("title") or ""
+    owner = ((data.get("owner") or {}).get("name") or "")
+    cover = _fix_cover(data.get("pic") or "")
+    bvid = data.get("bvid") or bvid
+    pages = data.get("pages") or []
+    items = []
+    for i, pg in enumerate(pages[:limit]):
+        page_no = int(pg.get("page") or (i + 1))
+        part = (pg.get("part") or "").strip() or ("P%d" % page_no)
+        items.append({
+            "key": "%s#%d" % (bvid or q, page_no),
+            "bvid": bvid,
+            "page": page_no,
+            "cid": int(pg.get("cid") or 0),
+            "title": part,
+            "duration": int(pg.get("duration") or 0),
+            "url": "https://www.bilibili.com/video/%s?p=%d" % (bvid, page_no),
+            "cover": cover,
+            "upper": owner,
+        })
+    return {
+        "kind": "video",
+        "bvid": bvid,
+        "aid": int(data.get("aid") or aid or 0),
+        "title": title,
+        "cover": cover,
+        "upper": owner,
+        "total": int(data.get("videos") or len(items)),
+        "items": items,
+        "truncated": len(pages) > limit,
     }

@@ -147,30 +147,19 @@ def _fmt_pair(fmt):
     return AUDIO_CODECS.get((fmt or "mp3").lower(), AUDIO_CODECS["mp3"])
 
 
-def download_audio(url, out_dir, quality="0", cookies_browser=None, cookies_raw=None,
-                   fmt="mp3", on_progress=None, on_stage=None):
-    """下载最佳音轨并按指定格式转码（mp3/m4a/wav/flac/ogg）。
+def download_stream(url, out_dir, cookies_browser=None, cookies_raw=None,
+                    on_progress=None, on_stage=None):
+    """阶段 1：只下载最佳音轨的原始文件，不做转码。
 
-    quality: '0'=最高/VBR/无损忽略, '320'=320kbps 等。
-    返回 dict(path, title, uploader, duration, thumbnail, video_id)。
+    返回 dict(path, ext, size, title, uploader, duration, thumbnail,
+              video_id, upload_date, webpage_url)。
     """
-    fmt = (fmt or "mp3").lower()
-    if fmt not in AUDIO_CODECS:
-        fmt = "mp3"
-    codec, ext = _fmt_pair(fmt)
-    if not find_ffmpeg():
-        raise DownloadError("缺少 FFmpeg，无法转换音频格式。")
     os.makedirs(out_dir, exist_ok=True)
     uid = str(int(time.time() * 1000))[-8:]
     opts = _base_opts(cookies_browser, cookies_raw)
     opts.update({
         "format": "bestaudio/best",
         "outtmpl": os.path.join(out_dir, "%(id)s." + uid + ".%(ext)s"),
-        "postprocessors": [{
-            "key": "FFmpegExtractAudio",
-            "preferredcodec": codec,
-            "preferredquality": str(quality) if codec in ("mp3", "m4a", "vorbis") else "0",
-        }],
         "overwrites": True,
     })
 
@@ -182,16 +171,13 @@ def download_audio(url, out_dir, quality="0", cookies_browser=None, cookies_raw=
                 total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
                 done = d.get("downloaded_bytes") or 0
                 pct = (done / total * 100) if total else 0
-                speed = d.get("speed") or 0
-                on_progress(min(95, pct), _fmt_speed(speed))
+                on_progress(min(99, pct), _fmt_speed(d.get("speed") or 0))
             elif d.get("status") == "finished":
-                on_progress(96, "转码中")
+                on_progress(100, "")
         except Exception:
             pass
 
     opts["progress_hooks"] = [hook]
-    if on_stage:
-        on_stage("解析视频信息")
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True)
@@ -204,34 +190,142 @@ def download_audio(url, out_dir, quality="0", cookies_browser=None, cookies_raw=
             raise DownloadError("该链接没有可下载的音频。")
         info = entries[0]
 
-    base = os.path.join(out_dir, "%s.%s" % (info.get("id"), uid))
-    out_file = base + ext
-    if not os.path.isfile(out_file):
-        for f in os.listdir(out_dir):
-            if f.startswith("%s.%s" % (info.get("id"), uid)) and f.lower().endswith(ext):
-                out_file = os.path.join(out_dir, f)
-                break
-    if not os.path.isfile(out_file):
-        for f in os.listdir(out_dir):
-            if f.startswith("%s.%s" % (info.get("id"), uid)) and not f.endswith(".part"):
-                cand = os.path.join(out_dir, f)
-                if os.path.splitext(cand)[1].lower() in (".mp3", ".m4a", ".wav", ".flac", ".ogg"):
-                    out_file = cand
-                    break
-    if not os.path.isfile(out_file):
-        raise DownloadError("转码未生成音频文件（FFmpeg 可能执行失败）。")
-    if on_stage:
-        on_stage("刮削元数据")
+    # 找到刚下载的原始音轨（yt-dlp 用的是 id + 时间戳命名，不会和别的任务撞）
+    prefix = "%s.%s" % (info.get("id") or "", uid)
+    audio_exts = (".m4a", ".mp3", ".wav", ".flac", ".ogg", ".opus",
+                  ".webm", ".m4s", ".aac", ".mp4")
+    target = ""
+    for f in os.listdir(out_dir):
+        if not f.startswith(prefix):
+            continue
+        if f.endswith((".part", ".ytdl", ".temp", ".json")):
+            continue
+        cand = os.path.join(out_dir, f)
+        if os.path.splitext(cand)[1].lower() in audio_exts:
+            target = cand
+            break
+    if not target:
+        raise DownloadError("下载未生成音频文件（可能被 B 站风控，请稍后重试或登录后重试）。")
     return {
-        "path": out_file,
+        "path": target,
+        "ext": os.path.splitext(target)[1].lower().lstrip("."),
+        "size": os.path.getsize(target),
         "title": info.get("title") or "",
         "uploader": info.get("uploader") or info.get("channel") or "",
         "duration": int(info.get("duration") or 0),
         "thumbnail": info.get("thumbnail") or "",
         "video_id": info.get("id") or "",
         "upload_date": info.get("upload_date") or "",
+        "webpage_url": info.get("webpage_url") or url,
     }
 
+
+def _ffmpeg_exe():
+    loc = find_ffmpeg()
+    if not loc:
+        return None
+    exe = os.path.join(loc, "ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+    return exe if os.path.isfile(exe) else None
+
+
+def transcode(src_path, out_dir=None, fmt="mp3", quality="320", duration=0,
+              timeout=1800, on_progress=None):
+    """阶段 2：用 FFmpeg 把原始音轨转成目标格式（mp3/m4a/wav/flac/ogg）。
+
+    on_progress(pct 0-100)：读 ffmpeg 的 -progress 输出实时上报，不是假进度。
+    """
+    fmt = (fmt or "mp3").lower()
+    if fmt not in AUDIO_CODECS:
+        fmt = "mp3"
+    _, ext = _fmt_pair(fmt)
+    exe = _ffmpeg_exe()
+    if not exe:
+        raise DownloadError("缺少 FFmpeg，无法转换音频格式。")
+    if not src_path or not os.path.isfile(src_path):
+        raise DownloadError("待转码文件不存在。")
+
+    out_dir = out_dir or os.path.dirname(src_path)
+    os.makedirs(out_dir, exist_ok=True)
+    stem = os.path.splitext(os.path.basename(src_path))[0][-16:]
+    dst = os.path.join(out_dir, "audio_%s%s" % (stem, ext))
+
+    q = str(quality or "320").rstrip("k")
+    best = q in ("0", "", "best")
+    args = [exe, "-y", "-hide_banner", "-nostdin", "-i", src_path,
+            "-vn", "-map", "0:a:0"]
+    if fmt == "mp3":
+        args += ["-q:a", "0"] if best else ["-c:a", "libmp3lame", "-b:a", q + "k"]
+    elif fmt == "m4a":
+        args += ["-c:a", "aac", "-b:a", ("192" if best else q) + "k"]
+    elif fmt == "wav":
+        args += ["-c:a", "pcm_s16le"]
+    elif fmt == "flac":
+        args += ["-c:a", "flac", "-compression_level", "8"]
+    else:
+        args += ["-c:a", "libvorbis", "-q:a", "5" if best else "6"]
+    args += ["-progress", "pipe:1", "-loglevel", "error", dst]
+
+    kw = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT,
+          "universal_newlines": True, "encoding": "utf-8", "errors": "replace"}
+    if os.name == "nt":
+        kw["creationflags"] = 0x08000000  # CREATE_NO_WINDOW，别闪黑框
+    proc = subprocess.Popen(args, **kw)
+    deadline = time.time() + max(60, timeout)
+    last = -1.0
+    err_tail = []
+    try:
+        for raw in proc.stdout:
+            line = (raw or "").strip()
+            if "=" not in line:
+                if line:
+                    err_tail.append(line)
+                    del err_tail[:-6]
+                continue
+            key, val = line.split("=", 1)
+            if key in ("out_time_us", "out_time_ms") and duration > 0:
+                try:
+                    secs = float(val) / 1e6
+                except Exception:
+                    continue
+                pct = max(0.0, min(99.0, secs / float(duration) * 100.0))
+                if on_progress and pct - last >= 1.0:
+                    last = pct
+                    on_progress(pct)
+            elif key == "progress" and val == "end" and on_progress:
+                on_progress(100)
+            if time.time() > deadline:
+                proc.kill()
+                raise DownloadError("转码超时（超过 %d 秒）。" % int(deadline - time.time() + timeout))
+    finally:
+        rc = proc.wait()
+
+    if rc != 0 or not os.path.isfile(dst):
+        msg = " / ".join(err_tail[-2:]) or ("ffmpeg 退出码 %s" % rc)
+        raise DownloadError("转码失败：%s" % msg[:200])
+    return {"path": dst, "size": os.path.getsize(dst), "format": fmt}
+
+
+def download_audio(url, out_dir, quality="0", cookies_browser=None, cookies_raw=None,
+                   fmt="mp3", on_progress=None, on_stage=None):
+    """兼容旧调用：下载 + 转码一步到位（内部就是上面两个阶段串起来）。"""
+    raw = download_stream(url, out_dir, cookies_browser=cookies_browser,
+                          cookies_raw=cookies_raw, on_progress=on_progress,
+                          on_stage=on_stage)
+    out = transcode(raw["path"], out_dir, fmt=fmt, quality=quality,
+                    duration=raw["duration"])
+    try:
+        os.remove(raw["path"])
+    except Exception:
+        pass
+    return {
+        "path": out["path"],
+        "title": raw["title"],
+        "uploader": raw["uploader"],
+        "duration": raw["duration"],
+        "thumbnail": raw["thumbnail"],
+        "video_id": raw["video_id"],
+        "upload_date": raw["upload_date"],
+    }
 
 def _fmt_speed(bps):
     if not bps:

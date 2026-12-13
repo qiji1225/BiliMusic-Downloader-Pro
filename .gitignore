@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# 本地配置与运行产物
+config.json
+run.log
+downloads/
+build/
+dist/
+_build/
+*.spec.bak
+
+# 体积过大的二进制（FFmpeg 随 Release 里的 WebUI 包分发）
+bin/ffmpeg.exe
+bin/ffprobe.exe
